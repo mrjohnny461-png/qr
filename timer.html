@@ -664,9 +664,13 @@ function getTestRoundFromProductId(pid) {
   return null;
 }
 
+let downstreamInitWipOffset = 0; // 本站下游所有工站之初始半成品備料套數總和 (用於對齊全線真實工件流向編號 P01, P02...)
+
 // 自動以當前模式與測試組數產生序號 (如 TEST1-P01 ~ TEST10-P01 或 P01)
+// 序號 N = 本站第 k 件 (currentOutWip + 1) + 下游各站初始半成品備料套數總和 (downstreamInitWipOffset)
 function getCurProductCode() {
-  const seq = String(currentOutWip + 1).padStart(2, '0');
+  const offset = Math.max(0, parseInt(downstreamInitWipOffset, 10) || 0);
+  const seq = String(currentOutWip + 1 + offset).padStart(2, '0');
   return currentSystemMode === "TEST" ? `TEST${currentTestRound}-P${seq}` : `P${seq}`;
 }
 
@@ -908,6 +912,8 @@ async function updateFlowInfo() {
     }
   }
 
+  window.currentTimerFlowData = Array.isArray(flowData) ? flowData : [];
+
   feederStations = flowData
     .filter(f => (f.next_station_id || "").trim() === stationId)
     .map(f => f.station_id.trim());
@@ -1093,6 +1099,62 @@ async function computeKitting() {
     } catch (e) {}
     return currentMaxWip;
   }
+
+  // 輔助函式：取得任一下游工站 s 的「初始半成品備料套數」(優先取雲端 station_wip.input_wip，其次取本機 subInit)
+  function getStationInitialSemiFinishedSets(st) {
+    let cloudInit = 0;
+    if (wipMap[st] && wipMap[st].input_wip !== undefined) {
+      cloudInit = Math.max(0, parseInt(wipMap[st].input_wip, 10) || 0);
+    }
+    let localInit = 0;
+    try {
+      const allRaw = JSON.parse(localStorage.getItem("ie_chair_group_station_raw") || "{}");
+      const curFk = getCurrentFlowKey();
+      const cfg = (allRaw[curFk] && allRaw[curFk][st]) || (allRaw[groupId] && allRaw[groupId][st]);
+      if (cfg && cfg.subInit !== undefined && cfg.subInit !== null && cfg.subInit !== "") {
+        localInit = Math.max(0, parseInt(cfg.subInit, 10) || 0);
+      }
+    } catch (e) {}
+    return Math.max(cloudInit, localInit);
+  }
+
+  // 🔢 計算【本站下游所有工站之初始半成品備料套數總和 (downstreamInitWipOffset)】
+  // 讓本站第 1 件產出的 product_id 自動加上下游已預先擺放的初始半成品套數，對齊最終成品編號
+  (function updateDownstreamInitOffset() {
+    const flowArr = Array.isArray(window.currentTimerFlowData) ? window.currentTimerFlowData : [];
+    const visited = new Set([stationId]);
+    const queue = [];
+    if (flowArr.length > 0) {
+      flowArr.forEach(f => {
+        const fromSt = (f.station_id || "").trim();
+        const toSt = (f.next_station_id || "").trim();
+        if (fromSt === stationId && toSt && !visited.has(toSt)) {
+          visited.add(toSt);
+          queue.push(toSt);
+        }
+      });
+      while (queue.length > 0) {
+        const curSt = queue.shift();
+        flowArr.forEach(f => {
+          const fromSt = (f.station_id || "").trim();
+          const toSt = (f.next_station_id || "").trim();
+          if (fromSt === curSt && toSt && !visited.has(toSt)) {
+            visited.add(toSt);
+            queue.push(toSt);
+          }
+        });
+      }
+    } else if (nextStationId) {
+      visited.add(nextStationId);
+    }
+    let totalOffset = 0;
+    visited.forEach(st => {
+      if (st !== stationId) {
+        totalOffset += getStationInitialSemiFinishedSets(st);
+      }
+    });
+    downstreamInitWipOffset = totalOffset;
+  })();
 
   // 📦 計算【本站送往下游之半成品在庫量 (currentOutBuffer)】與【滿載阻塞狀態 (isWipBlocked)】
   // 每個下游工站 s 皆有「本站半成品進入」，因此依據下游工站 s 自行決定的半成品 WIP 上限來判斷是否滿載阻擋
